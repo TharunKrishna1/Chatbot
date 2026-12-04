@@ -1,20 +1,23 @@
 
-# backend.py
-
 from langgraph.graph import StateGraph, START, END
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langchain_groq import ChatGroq
-from langchain_core.messages import BaseMessage, HumanMessage
-from typing import TypedDict, Annotated
+from langchain_core.messages import BaseMessage, SystemMessage
+from typing import TypedDict, Annotated, Any, Dict, Optional
 from langgraph.graph.message import add_messages
 from langgraph.prebuilt import ToolNode, tools_condition
 from langchain_community.tools import DuckDuckGoSearchRun
 from langchain_core.tools import tool
+from langchain_community.document_loaders import PyPDFLoader
+from langchain.text_splitter import RecursiveCharacterTextSplitter
+from langchain_community.vectorstores import FAISS
+from langchain_huggingface import HuggingFaceEmbeddings
 from dotenv import load_dotenv
 from groq import Groq
 import sqlite3
 import os
 import requests
+import tempfile
 
 load_dotenv()
 
@@ -26,13 +29,80 @@ client = Groq(api_key=os.getenv("GROQ_API_KEY"))
 ALPHAVANTAGE_API_KEY = os.getenv("ALPHAVANTAGE_API_KEY")
 
 # -------------------
-# 2. LLM
+# 2. LLM + Embeddings
 # -------------------
 
 llm = ChatGroq(model="openai/gpt-oss-20b")
 
+embeddings = HuggingFaceEmbeddings(
+    model_name="sentence-transformers/all-MiniLM-L6-v2"
+)
+
 # -------------------
-# 3. Tools
+# 3. PDF Retriever Store
+# -------------------
+
+_THREAD_RETRIEVERS: Dict[str, Any] = {}
+_THREAD_METADATA: Dict[str, dict] = {}
+
+
+def _get_retriever(thread_id: Optional[str]):
+    if thread_id and thread_id in _THREAD_RETRIEVERS:
+        return _THREAD_RETRIEVERS[thread_id]
+    return None
+
+
+def ingest_pdf(file_bytes: bytes, thread_id: str, filename: Optional[str] = None) -> dict:
+
+    if not file_bytes:
+        raise ValueError("No bytes received for ingestion.")
+
+    with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as temp_file:
+        temp_file.write(file_bytes)
+        temp_path = temp_file.name
+
+    try:
+        loader = PyPDFLoader(temp_path)
+        docs = loader.load()
+
+        splitter = RecursiveCharacterTextSplitter(
+            chunk_size=1000,
+            chunk_overlap=200,
+            separators=["\n\n", "\n", " ", ""]
+        )
+
+        chunks = splitter.split_documents(docs)
+
+        vector_store = FAISS.from_documents(chunks, embeddings)
+
+        retriever = vector_store.as_retriever(
+            search_type="similarity",
+            search_kwargs={"k": 4}
+        )
+
+        _THREAD_RETRIEVERS[str(thread_id)] = retriever
+
+        _THREAD_METADATA[str(thread_id)] = {
+            "filename": filename or os.path.basename(temp_path),
+            "documents": len(docs),
+            "chunks": len(chunks)
+        }
+
+        return {
+            "filename": filename or os.path.basename(temp_path),
+            "documents": len(docs),
+            "chunks": len(chunks)
+        }
+
+    finally:
+        try:
+            os.remove(temp_path)
+        except OSError:
+            pass
+
+
+# -------------------
+# 4. Tools
 # -------------------
 
 search_tool = DuckDuckGoSearchRun(region="us-en")
@@ -72,20 +142,57 @@ def calculator(first_num: float, second_num: float, operation: str) -> dict:
 @tool
 def get_stock_price(symbol: str) -> dict:
     """
-    Fetch latest stock price for a given symbol (e.g. 'AAPL', 'TSLA')
-    using Alpha Vantage with API key in the URL.
+    Fetch latest stock price using Alpha Vantage.
     """
-    url = f"https://www.alphavantage.co/query?function=GLOBAL_QUOTE&symbol={symbol}&apikey={ALPHAVANTAGE_API_KEY}"
-    r = requests.get(url)
+    url = (
+        "https://www.alphavantage.co/query"
+        f"?function=GLOBAL_QUOTE&symbol={symbol}"
+        f"&apikey={ALPHAVANTAGE_API_KEY}"
+    )
+
+    r = requests.get(url, timeout=15)
     return r.json()
 
 
-tools = [search_tool, get_stock_price, calculator]
+@tool
+def rag_tool(query: str, thread_id: Optional[str] = None) -> dict:
+    """
+    Retrieve relevant information from the uploaded PDF.
+    Always include the thread_id when calling this tool.
+    """
+
+    retriever = _get_retriever(thread_id)
+
+    if retriever is None:
+        return {
+            "error": "No document indexed for this chat. Upload a PDF first.",
+            "query": query
+        }
+
+    result = retriever.invoke(query)
+
+    context = [doc.page_content for doc in result]
+    metadata = [doc.metadata for doc in result]
+
+    return {
+        "query": query,
+        "context": context,
+        "metadata": metadata,
+        "source_file": _THREAD_METADATA.get(str(thread_id), {}).get("filename")
+    }
+
+
+tools = [
+    search_tool,
+    get_stock_price,
+    calculator,
+    rag_tool
+]
 
 llm_with_tools = llm.bind_tools(tools)
 
 # -------------------
-# 4. State
+# 5. State
 # -------------------
 
 class ChatState(TypedDict):
@@ -93,30 +200,49 @@ class ChatState(TypedDict):
 
 
 # -------------------
-# 5. Nodes
+# 6. Nodes
 # -------------------
 
-def chat_node(state: ChatState):
-    """LLM node that may answer or request a tool call."""
-    messages = state["messages"]
-    response = llm_with_tools.invoke(messages)
+def chat_node(state: ChatState, config=None):
+
+    thread_id = None
+
+    if config and isinstance(config, dict):
+        thread_id = config.get("configurable", {}).get("thread_id")
+
+    system_message = SystemMessage(
+        content=(
+            "You are a helpful assistant. "
+            "For questions about an uploaded PDF, use the rag_tool "
+            f"and include the thread_id '{thread_id}'. "
+            "You can also use web search, stock price, and calculator tools "
+            "when helpful. If no document is available, ask the user "
+            "to upload a PDF."
+        )
+    )
+
+    messages = [system_message, *state["messages"]]
+
+    response = llm_with_tools.invoke(messages, config=config)
+
     return {"messages": [response]}
 
 
 tool_node = ToolNode(tools)
 
-
 # -------------------
-# 6. Checkpointer
+# 7. Checkpointer
 # -------------------
 
-conn = sqlite3.connect(database="chatbot.db", check_same_thread=False)
+conn = sqlite3.connect(
+    database="chatbot.db",
+    check_same_thread=False
+)
 
 checkpointer = SqliteSaver(conn=conn)
 
-
 # -------------------
-# 7. Graph
+# 8. Graph
 # -------------------
 
 graph = StateGraph(ChatState)
@@ -126,21 +252,34 @@ graph.add_node("tools", tool_node)
 
 graph.add_edge(START, "chat_node")
 
-graph.add_conditional_edges("chat_node", tools_condition)
+graph.add_conditional_edges(
+    "chat_node",
+    tools_condition
+)
 
 graph.add_edge("tools", "chat_node")
 
 chatbot = graph.compile(checkpointer=checkpointer)
 
-
 # -------------------
-# 8. Helper Functions
+# 9. Helper Functions
 # -------------------
 
 def retrieve_all_threads():
+
     all_threads = set()
 
     for checkpoint in checkpointer.list(None):
-        all_threads.add(checkpoint.config["configurable"]["thread_id"])
+        all_threads.add(
+            checkpoint.config["configurable"]["thread_id"]
+        )
 
     return list(all_threads)
+
+
+def thread_has_document(thread_id: str) -> bool:
+    return str(thread_id) in _THREAD_RETRIEVERS
+
+
+def thread_document_metadata(thread_id: str) -> dict:
+    return _THREAD_METADATA.get(str(thread_id), {})
